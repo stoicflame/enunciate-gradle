@@ -50,6 +50,8 @@ import org.gradle.api.tasks.InputFile;
 import org.gradle.api.tasks.InputFiles;
 import org.gradle.api.tasks.OutputDirectories;
 import org.gradle.api.tasks.OutputDirectory;
+import org.gradle.api.tasks.PathSensitive;
+import org.gradle.api.tasks.PathSensitivity;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.TaskAction;
 import org.gradle.api.tasks.TaskCollection;
@@ -57,6 +59,7 @@ import org.gradle.api.tasks.compile.CompileOptions;
 import org.gradle.api.tasks.compile.JavaCompile;
 import org.gradle.api.tasks.util.PatternFilterable;
 import org.gradle.api.tasks.util.PatternSet;
+import org.gradle.work.DisableCachingByDefault;
 
 import com.webcohesion.enunciate.Enunciate;
 import com.webcohesion.enunciate.module.EnunciateModule;
@@ -69,6 +72,7 @@ import com.webcohesion.enunciate.module.EnunciateModule;
  * 
  * @author Jesper Skov
  */
+@DisableCachingByDefault(because = "Enunciate also reads the compile classpath, which is not declared as a task input")
 public class EnunciateTask extends DefaultTask {
 	// Copied from Enunciate Maven plugin
 	private static final List<String> VALID_CLASSPATH_TYPES = Arrays.asList("jar", "bundle", "eclipse-plugin", "ejb", "ejb-client");
@@ -138,6 +142,7 @@ public class EnunciateTask extends DefaultTask {
 	}
 
 	@InputFiles
+	@PathSensitive(PathSensitivity.RELATIVE)
 	public Property<FileTree> getMatchingSourceFiles() {
 		return matchingSourceFiles;
 	}
@@ -169,6 +174,7 @@ public class EnunciateTask extends DefaultTask {
 	}
 
 	@InputFile
+	@PathSensitive(PathSensitivity.NONE)
 	public RegularFileProperty getConfigurationFile() {
 		return configurationFile;
 	}
