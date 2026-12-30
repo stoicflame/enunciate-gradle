@@ -17,6 +17,7 @@ repositories {
 dependencies {
 	implementation gradleApi()
 	implementation "com.webcohesion.enunciate:enunciate-top:2.21.0"
+	testImplementation "junit:junit:4.13.2"
 }
 
 java {
