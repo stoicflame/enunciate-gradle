@@ -31,7 +31,9 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.gradle.api.DefaultTask;
+import org.gradle.api.JavaVersion;
 import org.gradle.api.artifacts.Configuration;
+import org.gradle.api.artifacts.ConfigurationContainer;
 import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.file.FileCollection;
@@ -83,14 +85,17 @@ public class EnunciateTask extends DefaultTask {
 	private final Property<String> configurationFileName;
 	private final RegularFileProperty configurationFile;
 	private final Property<String> classpathConfigName;
-	private final JavaPluginExtension javaPluginExtension;
+	private final FileCollection classpath;
+	private final Provider<JavaVersion> sourceCompatibility;
+	private final Provider<JavaVersion> targetCompatibility;
+	private final Provider<String> compilerEncoding;
+	private final FileCollection bootstrapClasspath;
 	private final ListProperty<String> extraJavacArgs;
 	private final MapProperty<String, File> exports;
 	private final PatternFilterable filter = new PatternSet();
-	private final SourceSet mainSourceSet;
 	private final ConfigurableFileCollection sourcePath;
 	private final Property<FileTree> matchingSourceFiles;
-	private Configuration enunciateModuleConfiguration;
+	private final ConfigurableFileCollection enunciateModules;
 
 	public EnunciateTask() {
 		ObjectFactory of = getProject().getObjects();
@@ -110,22 +115,37 @@ public class EnunciateTask extends DefaultTask {
 		classpathConfigName = of.property(String.class)
 				.convention("compileClasspath");
 
-		javaPluginExtension = getProject().getExtensions().findByType(JavaPluginExtension.class);
-
 		extraJavacArgs = of.listProperty(String.class);
 		exports = of.mapProperty(String.class, File.class);
 		
 		dependsOn(getProject().getTasks().getByName("classes"));
 
-		mainSourceSet = javaPluginExtension.getSourceSets().findByName("main");
 		sourcePath = getProject().files();
+		enunciateModules = getProject().files();
+
+		// With the configuration cache, Gradle saves the fields of this task and later runs it without the project.
+		// It cannot save configurations, source sets or other tasks, so they are only local variables here and the
+		// fields hold providers and file collections. For the same reason run() must not use getProject().
+		JavaPluginExtension javaPluginExtension = getProject().getExtensions().findByType(JavaPluginExtension.class);
+		SourceSet mainSourceSet = javaPluginExtension.getSourceSets().findByName("main");
+		ConfigurationContainer configurations = getProject().getConfigurations();
+		TaskCollection<JavaCompile> javaCompilers = getProject().getTasks().withType(JavaCompile.class);
 
 		matchingSourceFiles = of.property(FileTree.class)
 			.convention(getProject().provider(() -> mainSourceSet.getAllJava().getAsFileTree().matching(filter)));
+		classpath = getProject().files(classpathConfigName.map(configurations::getByName));
+		sourceCompatibility = getProject().provider(javaPluginExtension::getSourceCompatibility);
+		targetCompatibility = getProject().provider(javaPluginExtension::getTargetCompatibility);
+
+		Provider<CompileOptions> firstCompilerOptions = getProject().provider(() ->
+			javaCompilers.isEmpty() ? null : javaCompilers.iterator().next().getOptions());
+		compilerEncoding = firstCompilerOptions.map(CompileOptions::getEncoding);
+		bootstrapClasspath = getProject().files(firstCompilerOptions.map(CompileOptions::getBootstrapClasspath)
+			.orElse(getProject().files()));
 	}
 
 	public void setEnunciateModuleConfig(Configuration configuration) {
-		enunciateModuleConfiguration = configuration;
+		enunciateModules.setFrom(configuration);
 	}
 
 	public void setClasspathConfigName(Provider<String> configNameProvider) {
@@ -213,7 +233,7 @@ public class EnunciateTask extends DefaultTask {
 			log.info("Enunciate task did nothing - did not find configuration file {}", configFile);
 		}
 		
-		List<URL> moduleUrls = enunciateModuleConfiguration.getFiles().stream()
+		List<URL> moduleUrls = enunciateModules.getFiles().stream()
 			.map(this::fileToUrl)
 			.collect(Collectors.toList());
 		URL[] moduleUrlsArray = moduleUrls.toArray(new URL[moduleUrls.size()]);
@@ -245,7 +265,7 @@ public class EnunciateTask extends DefaultTask {
 		enunciate.setBuildDir(buildDirectory.get().getAsFile());
 		enunciate.setSourceFiles(inputFiles);
 		enunciate.setClasspath(getClasspathJars());
-		enunciate.getCompilerArgs().addAll(buildCompilerArgs(javaPluginExtension));
+		enunciate.getCompilerArgs().addAll(buildCompilerArgs());
 		enunciate.getCompilerArgs().addAll(extraJavacArgs.get());
 		
 		ArrayList<File> sourcePathArg = new ArrayList<>(sourcePath.getFiles());
@@ -264,7 +284,11 @@ public class EnunciateTask extends DefaultTask {
 			enunciate.addExport(export.getKey(), export.getValue());
 		}
 		
-		enunciate.run();
+		// Only one task at a time: Enunciate's Swagger module keeps the operationIds in a static map that is not
+		// thread-safe, and Gradle can run these tasks in parallel (with the configuration cache or --parallel).
+		synchronized (Enunciate.class) {
+			enunciate.run();
+		}
 	}
 
 	private URL fileToUrl(File f) {
@@ -278,8 +302,7 @@ public class EnunciateTask extends DefaultTask {
 	// Filters out files that are invalid in classpath context.
 	// An example is .pom files which may appear when BOMs are used.
 	private List<File> getClasspathJars() {
-		return getProject().getConfigurations().getByName(classpathConfigName.get())
-				.getFiles()
+		return classpath.getFiles()
 				.stream()
 				.filter(this::isValidClasspathElement)
 				.collect(Collectors.toList());
@@ -292,28 +315,17 @@ public class EnunciateTask extends DefaultTask {
 		return include;
 	}
 
-	private List<String> buildCompilerArgs(JavaPluginExtension javaPluginExtension) {
-		TaskCollection<JavaCompile> javaCompilers = getProject().getTasks().withType(JavaCompile.class);
-		CompileOptions firstCompilerOptions = javaCompilers.isEmpty() ? null : javaCompilers.iterator().next().getOptions();
-
+	private List<String> buildCompilerArgs() {
         List<String> args = new ArrayList<>(Arrays.asList(
-                "-source", javaPluginExtension.getSourceCompatibility().toString(),
-                "-target", javaPluginExtension.getTargetCompatibility().toString(),
-                "-encoding", getDefaultOrCompilerEncoding(firstCompilerOptions)));
+                "-source", sourceCompatibility.get().toString(),
+                "-target", targetCompatibility.get().toString(),
+                "-encoding", compilerEncoding.getOrElse(Charset.defaultCharset().name())));
 
-		if (firstCompilerOptions != null) {
-			FileCollection bootClasspath = firstCompilerOptions.getBootstrapClasspath();
-			if (bootClasspath != null) {
-				args.add("-bootclasspath");
-				args.add(bootClasspath.getAsPath());
-			}
+		if (!bootstrapClasspath.isEmpty()) {
+			args.add("-bootclasspath");
+			args.add(bootstrapClasspath.getAsPath());
 		}
 		
 		return args;
-	}
-
-	private String getDefaultOrCompilerEncoding(CompileOptions compileOptions) {
-		String compilerEncoding = compileOptions != null ? compileOptions.getEncoding() : null;
-		return compilerEncoding == null ? Charset.defaultCharset().name() : compilerEncoding;
 	}
 }
